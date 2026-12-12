@@ -3822,15 +3822,7 @@ private:
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, n_keep, n_keep + n_discard)) {
-                    SLT_WRN(slot, "context shift seq_rm [%d, %d) failed, continuing\n", n_keep, n_keep + n_discard);
-                }
-
-                if (ctx_dft) {
-                    if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, n_keep, n_keep + n_discard)) {
-                        SLT_WRN(slot, "context shift seq_rm dft [%d, %d) failed, continuing\n", n_keep, n_keep + n_discard);
-                    }
-                }
+                slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
                 // add generated tokens to cache
@@ -3956,12 +3948,8 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                {
-                    const llama_pos p0_ckpt = ckpt.pos_max + 1;
-                    auto * mem_dft = llama_get_memory(ctx_dft);
-                    if (!llama_memory_seq_rm(mem_dft, slot.id, p0_ckpt, -1)) {
-                        SLT_WRN(slot, "ckpt seq_rm [%d, end) failed, skipping\n", p0_ckpt);
-                    }
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                    GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }
 
@@ -4066,7 +4054,6 @@ private:
 
                         // keep track how many tokens we can reuse from the previous state
                         int n_past = 0;
-                        int n_past_common = 0;
 
                         // empty prompt passed -> release the slot and send empty response
                         if (input_tokens.empty()) {
@@ -4136,7 +4123,6 @@ private:
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
-                                n_past_common = n_past;
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
@@ -4196,15 +4182,7 @@ private:
 
                                             const int64_t kv_shift = (int64_t) head_p - (int64_t) head_c;
 
-                                            if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, head_p, head_c)) {
-                                                SLT_WRN(slot, "cache reuse seq_rm [%zu, %zu) failed, continuing\n", head_p, head_c);
-                                            }
-
-                                            if (ctx_dft) {
-                                                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, head_p, head_c)) {
-                                                    SLT_WRN(slot, "cache reuse seq_rm dft [%zu, %zu) failed, continuing\n", head_p, head_c);
-                                                }
-                                            }
+                                            slot.mem.seq_rm (slot.id, head_p, head_c);
                                             slot.mem.seq_add(slot.id, head_c, head_c + n_match, kv_shift);
 
                                             for (size_t i = 0; i < n_match; i++) {
@@ -4341,7 +4319,7 @@ private:
 
                         metrics.add_prompt_cached(n_past);
 
-                        slot.prompt.tokens.keep_first(std::max((size_t) n_past_common, (size_t) n_past));
+                        slot.prompt.tokens.keep_first(n_past);
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -4373,14 +4351,7 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, p0, -1)) {
-                        SLT_WRN(slot, "memory_seq_rm [%d, end) failed, continuing\n", p0);
-                    }
-                    if (ctx_dft) {
-                        if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, p0, -1)) {
-                            SLT_WRN(slot, "dft: memory_seq_rm [%d, end) failed, continuing\n", p0);
-                        }
-                    }
+                    slot.mem.seq_rm(slot.id, p0, -1);
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
@@ -5011,12 +4982,7 @@ private:
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
-                            const llama_pos p0_ckpt = ckpt.pos_max + 1;
-                            auto * mem_dft = llama_get_memory(slot.ctx_dft);
-                            if (!llama_memory_seq_rm(mem_dft, slot.id, p0_ckpt, -1)) {
-                                SLT_WRN(slot, "rollback seq_rm dft [%d, end) failed, skipping\n", p0_ckpt);
-                            }
-                        }
+                        slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
@@ -5063,20 +5029,7 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            {
-                const llama_pos p0_sp = slot.prompt.tokens.pos_next();
-                auto * mem_tgt = llama_get_memory(slot.ctx_tgt);
-                if (!llama_memory_seq_rm(mem_tgt, slot.id, p0_sp, -1)) {
-                    SLT_WRN(slot, "spec: seq_rm [%d, end) failed, skipping\n", p0_sp);
-                }
-            }
-            if (slot.ctx_dft) {
-                const llama_pos p0_sp = slot.prompt.tokens.pos_next();
-                auto * mem_dft = llama_get_memory(slot.ctx_dft);
-                if (!llama_memory_seq_rm(mem_dft, slot.id, p0_sp, -1)) {
-                    SLT_WRN(slot, "spec dft: seq_rm [%d, end) failed, skipping\n", p0_sp);
-                }
-            }
+            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
